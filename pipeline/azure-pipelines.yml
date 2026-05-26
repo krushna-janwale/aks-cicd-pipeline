@@ -1,0 +1,164 @@
+trigger:
+  branches:
+    include:
+      - main
+      - release/*
+  paths:
+    exclude:
+      - README.md
+      - docs/*
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  ACR_NAME: "myacr"
+  IMAGE_NAME: "demo-app"
+  AKS_CLUSTER: "my-aks-cluster"
+  AKS_RESOURCE_GROUP: "my-aks-rg"
+  K8S_NAMESPACE: "production"
+  DOCKER_FILE: "docker/Dockerfile"
+
+stages:
+
+  # ── Stage 1: Build & Test ──────────────────────────────────
+  - stage: Build
+    displayName: "Build & Test"
+    jobs:
+      - job: BuildAndTest
+        displayName: "Build, Lint & Unit Test"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.11"
+
+          - script: |
+              pip install -r app/requirements.txt
+              pip install pytest flake8
+            displayName: "Install dependencies"
+
+          - script: |
+              flake8 app/ --max-line-length=120 --exclude=__pycache__
+            displayName: "Lint with flake8"
+
+          - script: |
+              pytest tests/ -v --junitxml=test-results.xml
+            displayName: "Run unit tests"
+            continueOnError: false
+
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFiles: "test-results.xml"
+              testRunTitle: "Unit Tests"
+
+  # ── Stage 2: Code Quality ──────────────────────────────────
+  - stage: CodeQuality
+    displayName: "Code Quality"
+    dependsOn: Build
+    jobs:
+      - job: SonarQube
+        displayName: "SonarQube Analysis"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: SonarQubePrepare@5
+            inputs:
+              SonarQube: "SonarQube-ServiceConnection"
+              scannerMode: "CLI"
+              configMode: "manual"
+              cliProjectKey: "demo-app"
+              cliProjectName: "Demo App"
+              cliSources: "app"
+
+          - task: SonarQubeAnalyze@5
+            displayName: "Run SonarQube Analysis"
+
+          - task: SonarQubePublish@5
+            inputs:
+              pollingTimeoutSec: "300"
+
+  # ── Stage 3: Docker Build & Security Scan ─────────────────
+  - stage: DockerBuildScan
+    displayName: "Docker Build & Scan"
+    dependsOn: CodeQuality
+    jobs:
+      - job: DockerBuild
+        displayName: "Build Image & Trivy Scan"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: AzureCLI@2
+            displayName: "Login to ACR"
+            inputs:
+              azureSubscription: "Azure-ServiceConnection"
+              scriptType: "bash"
+              scriptLocation: "inlineScript"
+              inlineScript: |
+                az acr login --name $(ACR_NAME)
+
+          - script: |
+              docker build \
+                -f $(DOCKER_FILE) \
+                -t $(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(Build.BuildId) \
+                -t $(ACR_NAME).azurecr.io/$(IMAGE_NAME):latest \
+                .
+            displayName: "Build Docker image"
+
+          - script: |
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+              trivy image \
+                --exit-code 1 \
+                --severity HIGH,CRITICAL \
+                --no-progress \
+                $(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(Build.BuildId)
+            displayName: "Trivy vulnerability scan"
+
+          - script: |
+              docker push $(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(Build.BuildId)
+              docker push $(ACR_NAME).azurecr.io/$(IMAGE_NAME):latest
+            displayName: "Push image to ACR"
+
+  # ── Stage 4: Deploy to AKS ────────────────────────────────
+  - stage: Deploy
+    displayName: "Deploy to AKS"
+    dependsOn: DockerBuildScan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployToAKS
+        displayName: "Rolling Deploy to AKS"
+        environment: "production"
+        pool:
+          vmImage: "ubuntu-latest"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: "Get AKS credentials"
+                  inputs:
+                    azureSubscription: "Azure-ServiceConnection"
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(AKS_RESOURCE_GROUP) \
+                        --name $(AKS_CLUSTER)
+
+                - script: |
+                    kubectl set image deployment/demo-app \
+                      demo-app=$(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(Build.BuildId) \
+                      -n $(K8S_NAMESPACE)
+
+                    kubectl rollout status deployment/demo-app \
+                      -n $(K8S_NAMESPACE) \
+                      --timeout=5m
+                  displayName: "Rolling update & verify"
+
+                - script: |
+                    kubectl get pods -n $(K8S_NAMESPACE) -l app=demo-app
+                    kubectl get hpa -n $(K8S_NAMESPACE)
+                  displayName: "Verify deployment"
